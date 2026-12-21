@@ -1,0 +1,69 @@
+name: makefun-submit
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    env:
+      SLUG: best-escape-room-game-20261221-1600
+      TITLE: The Clockmaker's Study
+      KIT_SHA256: a862c568fac5882bff8eb14ee43a66a9a9c3c80d228bdd6392d498fa116de44c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test entry
+        run: |
+          mkdir -p /tmp/out
+          MAKEFUN_OUTPUT_DIR=/tmp/out node main.ts
+          test -f /tmp/out/dossier.json
+          test -f /tmp/out/game/index.html
+          ls /tmp/out/screenshots
+      - name: Download kit and verify sha
+        run: |
+          curl -sS -D /tmp/kit-headers.txt -o /tmp/kit.tar.gz "https://make.fun/c/$SLUG/kit"
+          grep -i '^x-kit-tarball-sha256:' /tmp/kit-headers.txt
+          echo "$KIT_SHA256  /tmp/kit.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/kit && tar -xzf /tmp/kit.tar.gz -C /tmp/kit
+          echo "KIT_DIR=$(find /tmp/kit -maxdepth 1 -mindepth 1 -type d | head -1)" >> "$GITHUB_ENV"
+      - name: Write wallet keypair
+        env:
+          WALLET_JSON: ${{ secrets.MAKEFUN_WALLET_JSON }}
+        run: |
+          printf '%s' "$WALLET_JSON" > /tmp/wallet.json
+          chmod 600 /tmp/wallet.json
+      - name: Bundle transcripts
+        run: |
+          cd "$KIT_DIR"
+          node cli/makefun.mjs bundle --repo "$GITHUB_WORKSPACE" --out /tmp/transcripts.tar.gz \
+            --session "$GITHUB_WORKSPACE/.makefun/session.jsonl" \
+            --parent-session "$GITHUB_WORKSPACE/.makefun/parent-session.jsonl" \
+            --system-prompt "$GITHUB_WORKSPACE/.makefun/system-prompt.md" \
+            --prompt-file "$GITHUB_WORKSPACE/.makefun/prompt.txt" \
+            --prompt-origin handed-off \
+            --prompt-via "Leo approval handed off by parent agent to builder subagent" \
+            --muse-usage "$GITHUB_WORKSPACE/.makefun/muse-usage.jsonl" \
+            --provider meta --model muse-spark-1.3 --mcp none --effort default \
+            --instructions none
+      - name: Check
+        run: |
+          cd "$KIT_DIR"
+          node cli/makefun.mjs check --repo "$GITHUB_WORKSPACE" --commit "$GITHUB_SHA" \
+            --transcripts /tmp/transcripts.tar.gz --json | tee /tmp/check.json
+          python3 -c "import json,sys; d=json.load(open('/tmp/check.json')); f=d.get('failed') or []; print('failed',f); sys.exit(1 if f else 0)"
+      - name: Submit
+        env:
+          MAKEFUN_API_KEY: ${{ secrets.MAKEFUN_API_KEY }}
+        run: |
+          cd "$KIT_DIR"
+          node cli/makefun.mjs submit --competition "$SLUG" \
+            --repo-url "https://github.com/$GITHUB_REPOSITORY" \
+            --commit "$GITHUB_SHA" --title "$TITLE" \
+            --bundle /tmp/transcripts.tar.gz --keypair /tmp/wallet.json --json
